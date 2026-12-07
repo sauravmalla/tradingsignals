@@ -318,7 +318,7 @@ footer{padding:0 16px 30px;color:var(--muted);font-size:12px;max-width:90ch}
   <div class="watchHead"><h2>Watchlist</h2><span id="scanStatus"></span></div>
   <form id="addForm" class="addForm"><input id="addSym" autocomplete="off" spellcheck="false" placeholder="Add pair, e.g. ETHUSDT.P" aria-label="Pair to add"><button class="btn" type="submit">Add</button></form>
   <ul id="watchList"></ul>
-  <p class="hint">Each pair is tested with the timeframe chosen above, and refreshes every minute. New signals on saved pairs pop up even when another pair is on the chart.</p>
+  <p class="hint">Each pair is tested with the timeframe chosen above, and refreshes every minute. Net, win rate and trades cover the same days as the daily table (Settings → Days in daily table), starting from the daily investment. New signals on saved pairs pop up even when another pair is on the chart.</p>
 </aside>
 <div class="main" id="mainArea">
 <div class="titleRow">
@@ -420,7 +420,9 @@ footer{padding:0 16px 30px;color:var(--muted);font-size:12px;max-width:90ch}
 // ============================================================================
 const TF_SEC = {"1m":60,"3m":180,"5m":300,"15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"1d":86400};
 const DEFAULTS = {
-  symbol:"SOLUSDT", market:"perp", tf:"5m", htf:"1h", legacy:true, dark:false,
+  symbol:"SOLUSDT", market:"perp", tf:"5m", htf:"1h", legacy:false, dark:false,
+  useMinMove:true, minTpFeeX:3, blockHyped:true,
+  entryMode:"dip", useLevels:true, spikeExit:true, spikeATR:1.5,
   showLabels:true, showLivePre:true, showBreaks:true, floats:null, showVolume:true, showSR:true, showHype:true, showRev:true, showVP:true, showBook:false, ribbonFill:false, tz:"local", daysToShow:7, decimals:"auto",
   autoTune:true, blockSideways:true, useRetest:true, slopeBars:3,
   useAdx:true, minAdx:20, useHTF:true, htfLen:50,
@@ -432,18 +434,22 @@ const DEFAULTS = {
   outlookOpen:true,
   pullbackEntry:true, pullbackAuto:true, pullbackBars:8, tradeDir:"both",
   earlyExit:true, earlyAdverse:0.4, earlyConfirm:2, earlyWarn:true,
+  tp1Share:40, dailyReset:true,
+  protect:true, beTrigger:0.6, minRR:1.0, maxDayLosses:2, maxDayLossPct:5, lossPause:6,
   showWatch:true,
   watchlist:[{symbol:"BTCUSDT",market:"perp"},{symbol:"ETHUSDT",market:"perp"},{symbol:"SOLUSDT",market:"perp"},{symbol:"SUIUSDT",market:"perp"}]
 };
 // "Original script": exactly the rules of the first MAX indicator, with none of the v2 filters or fixes.
-const LEGACY = {useAdx:false,useHTF:false,useVol:false,useRsi:false,useCandle:false,maxExt:0,cooldown:0,flip:false,conservative:false,useFees:false,slopeBars:1};
+const LEGACY = {useAdx:false,useHTF:false,useVol:false,useRsi:false,useCandle:false,maxExt:0,cooldown:0,flip:false,conservative:false,useFees:false,slopeBars:1,useMinMove:false,blockHyped:false,useLevels:false,spikeExit:false,entryMode:"close",protect:false};
 const LS_KEY = "maxSignals.settings.v2";
 function loadCfg(){ try{ return {...DEFAULTS, ...JSON.parse(localStorage.getItem(LS_KEY)||"{}")}; }catch(e){ return {...DEFAULTS}; } }
 function saveCfg(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(cfg)); }catch(e){} }
 let cfg = loadCfg();
 // one-time switch: show the yellow volume profile on the right by default, order book optional
 if(!cfg.vpLayout2){ cfg.showVP=true; cfg.showBook=false; cfg.vpLayout2=true; saveCfg(); }
-cfg.legacy = true;   // the page always runs the original MAX script rules
+// one-time switch: older versions forced the original (unfiltered) rules on every load and saved that.
+// Turn the entry filters on once; after this, the "Original rules" setting is respected.
+if(!cfg.strictV3){ cfg.legacy=false; cfg.strictV3=true; saveCfg(); }
 
 const TZ_OPTS = [["local","This computer"]];
 [-12,-11,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,5.5,5.75,6,7,8,9,10,11,12,13,14].forEach(h=>{
@@ -459,9 +465,27 @@ const FIELDS = [
   ]],
   ["Pullback entry", [
     ["pullbackEntry","Wait for a pullback before entering (no chasing)","bool"],
+    ["entryMode","How to enter after the pullback","select",[
+      ["dip","Confirm, then limit order at the middle of that candle (recommended)"],
+      ["zone","Limit order at the ribbon centre, no confirmation (best price, riskier)"],
+      ["close","Market entry on the confirming candle's close"]]],
     ["pullbackAuto","Set the waiting time automatically for each coin","bool"],
     ["pullbackBars","Candles to wait (when automatic is off)","num",2,1],
     ["tradeDir","Futures trade direction","select",[["both","Long and short"],["long","Long (buy) only"],["short","Short (sell) only"]]]
+  ]],
+  ["Exit near the high (long) / low (short)", [
+    ["tp1Share","Share of the position closed at TP1 % (the rest goes to TP2)","num",0,5],
+    ["useLevels","Put TP2 just before the next resistance (support for shorts), and skip trades with no room to TP1","bool"],
+    ["spikeExit","After TP1, take the rest when price spikes far past the ribbon","bool"],
+    ["spikeATR","Spike size: ATR beyond the ribbon","num",0.5,0.1]
+  ]],
+  ["Capital protection (fewer, smaller losses)", [
+    ["protect","Turn on capital protection","bool"],
+    ["beTrigger","Move stop to break-even once price is this share of the way to TP1 (0 = off)","num",0,0.05],
+    ["minRR","Skip trades where TP1 is less than this many times the stop distance","num",0,0.1],
+    ["maxDayLosses","Stop new trades for the day after this many losses (0 = off)","num",0,1],
+    ["maxDayLossPct","Stop new trades for the day after losing this % (0 = off)","num",0,0.5],
+    ["lossPause","Extra candles to wait after a losing trade","num",0,1]
   ]],
   ["Early exit", [
     ["earlyExit","Exit early when the market turns against the trade","bool"],
@@ -469,8 +493,28 @@ const FIELDS = [
     ["earlyConfirm","Reversal signs needed to confirm (out of 5)","num",1,1],
     ["earlyWarn","Show a warning before the exit","bool"]
   ]],
+  ["Entry filters (stronger entries)", [
+    ["legacy","Original rules: switch ALL filters off (not recommended)","bool"],
+    ["useAdx","Need a real trend (ADX and DI agree)","bool"], ["minAdx","Minimum ADX","num",0,1],
+    ["useHTF","Trade only with the higher-timeframe trend","bool"],
+    ["htf","Higher timeframe","select",[["15m","15m"],["1h","1h"],["4h","4h"]]], ["htfLen","Higher-timeframe EMA length","num",5,1],
+    ["useVol","Need volume at or above average","bool"], ["volMult","Volume vs 20-candle average","num",0.1,0.1],
+    ["useRsi","RSI must agree (above 50 for buys, below 50 for sells)","bool"],
+    ["rsiBuyMax","No buys when RSI is above","num",50,1], ["rsiSellMin","No sells when RSI is below","num",0,1],
+    ["useCandle","Signal candle must close in the trade direction","bool"],
+    ["maxExt","Skip if price is this many ATR past the ribbon (0 = off)","num",0,0.1],
+    ["blockHyped","No buys while a coin is HYPED or showing FALL RISK","bool"],
+    ["useMinMove","Skip trades where TP1 is too small to beat fees","bool"],
+    ["minTpFeeX","TP1 must be at least this many times the round-trip fee","num",1,0.5],
+    ["cooldown","Candles to wait after a trade closes","num",0,1],
+    ["slopeBars","Ribbon slope lookback (candles)","num",1,1],
+    ["flip","Exit when the trend flips","bool"],
+    ["conservative","Count candles that touch both target and stop as a loss","bool"],
+    ["useFees","Include fees in results","bool"], ["fee","Fee per side %","num",0,0.01]
+  ]],
   ["Signals, exits and results", [
     ["blockSideways","Block signals in sideways market","bool"], ["useRetest","Require ribbon retest","bool"], ["autoTune","Auto tune for 5m and 15m","bool"],
+    ["dailyReset","Start every day with a fresh daily investment (no carry-over)","bool"],
     ["capital","Daily initial investment $","num",1,1], ["useLev","Use leverage in PNL","bool"], ["maxLev","Maximum leverage","num",1,1]
   ]]
 ];
@@ -644,6 +688,46 @@ function compute(C, HT, cfg){
   };
   const market=i=> ts[i]===1&&Cl[i]>emaS[i] ? "BULLISH" : ts[i]===-1&&Cl[i]<emaS[i] ? "BEARISH" : "SIDEWAYS";
 
+  // Swing highs/lows (10 candles each side). A swing only "exists" from RV_LB candles after it,
+  // so the backtest never uses a level it couldn't have seen yet.
+  const RV_LB=10, pivots=[];
+  for(let k=RV_LB;k<n-RV_LB;k++){
+    let isH=true, isL=true;
+    for(let j=k-RV_LB;j<=k+RV_LB;j++){ if(j===k) continue; if(H[j]>H[k]) isH=false; if(L[j]<L[k]) isL=false; if(!isH&&!isL) break; }
+    if(isH) pivots.push({p:H[k], k}); if(isL) pivots.push({p:L[k], k});
+  }
+  // nearest known swing level above (d=1, resistance) or below (d=-1, support) a price
+  function nextLevel(k, price, d){
+    let best=NaN;
+    for(const v of pivots){
+      if(v.k+RV_LB>k || v.k<k-300) continue;
+      if(d===1 ? v.p>price : v.p<price){ if(Number.isNaN(best) || (d===1 ? v.p<best : v.p>best)) best=v.p; }
+    }
+    return best;
+  }
+  // Stop and targets for an entry at price e, using indicator values from candle k.
+  // TP2 is pulled in to just before the next resistance (support for shorts), so the exit sits
+  // where sellers (buyers) are likely, and trades with no room to reach TP1 are skipped.
+  function plan(k, d, e, slOverride){
+    const a=atr[k];
+    const sl= Number.isFinite(slOverride) ? slOverride : e-d*a*P.sl;
+    const tp1=e+d*a*P.tp1; let tp2=e+d*a*tp2ATR[k], level=NaN, ok=true;
+    if(cfg.useLevels){
+      level=nextLevel(k, e, d);
+      if(Number.isFinite(level)){
+        const tgt=level-d*a*0.15;
+        if(d*(tgt-tp1)<0) ok=false;
+        else if(d*(tgt-tp2)<0) tp2= d*(tgt-tp1)>=a*0.3 ? tgt : tp1+d*a*0.3;
+      }
+    }
+    let why= ok ? "" : d===1?"RESISTANCE TOO CLOSE":"SUPPORT TOO CLOSE";
+    if(ok && cfg.protect && cfg.minRR>0){
+      const risk=Math.abs(e-sl), reward=Math.abs(tp1-e);
+      if(!(risk>0) || reward/risk<cfg.minRR){ ok=false; why=`REWARD:RISK ${risk>0?(reward/risk).toFixed(2):"0"} < ${cfg.minRR}`; }
+    }
+    return {sl, tp1, tp2, level, ok, why};
+  }
+
   // Early exit: price is heading to the stop AND momentum confirms the reversal.
   function earlyCheck(i, s){
     const d=s.side, dist=Math.abs(s.entry-s.sl), against=d*(s.entry-Cl[i]);
@@ -664,15 +748,19 @@ function compute(C, HT, cfg){
     if(i<1) return res;
     const allow= !cfg.blockSideways || market(i)!=="SIDEWAYS";
     const cool= lastExit===null || i-lastExit>=cfg.cooldown;
+    const prot=protectBlock(i);
     const strB= !cfg.useAdx || (adx[i]>=cfg.minAdx && pdi[i]>mdi[i] && !flat[i]);
     const strS= !cfg.useAdx || (adx[i]>=cfg.minAdx && mdi[i]>pdi[i] && !flat[i]);
-    const momB= !cfg.useRsi || (rsi[i]>50 && rsi[i]<cfg.rsiBuyMax && !fall[i]);
+    const momB= (!cfg.useRsi || (rsi[i]>50 && rsi[i]<cfg.rsiBuyMax)) && !(cfg.blockHyped && (fall[i] || hype[i]==="HYPED"));
+    // Is TP1 far enough away to be worth the fees? (fees are % of price, so this doesn't depend on leverage)
+    const feeRT=2*(cfg.fee||0.06), tp1Pct= Cl[i]>0 ? atr[i]*P.tp1/Cl[i]*100 : 0;
+    const bigEnough= !cfg.useMinMove || tp1Pct>=feeRT*cfg.minTpFeeX;
     const momS= !cfg.useRsi || (rsi[i]<50 && rsi[i]>cfg.rsiSellMin);
     const extB= cfg.maxExt>0 && Cl[i]>upper[i]+atr[i]*cfg.maxExt;
     const extS= cfg.maxExt>0 && Cl[i]<lower[i]-atr[i]*cfg.maxExt;
     const candB= !cfg.useCandle || Cl[i]>O[i], candS= !cfg.useCandle || Cl[i]<O[i];
-    res.whyB= !cool?"COOLDOWN" : !strB?"CHOP/ADX" : !htfBull(i)?"HTF DOWN" : !volOk(i)?"LOW VOL" : !momB?"RSI" : extB?"EXTENDED" : !candB?"CANDLE" : "READY";
-    res.whyS= !cool?"COOLDOWN" : !strS?"CHOP/ADX" : !htfBear(i)?"HTF UP" : !volOk(i)?"LOW VOL" : !momS?"RSI" : extS?"EXTENDED" : !candS?"CANDLE" : "READY";
+    res.whyB= !cool?"COOLDOWN" : prot ? prot : !bigEnough?"MOVE TOO SMALL" : !strB?"CHOP/ADX" : !htfBull(i)?"HTF DOWN" : !volOk(i)?"LOW VOL" : !momB?(hype[i]!=="NORMAL"&&cfg.blockHyped?"HYPED":"RSI") : extB?"EXTENDED" : !candB?"CANDLE" : "READY";
+    res.whyS= !cool?"COOLDOWN" : prot ? prot : !bigEnough?"MOVE TOO SMALL" : !strS?"CHOP/ADX" : !htfBear(i)?"HTF UP" : !volOk(i)?"LOW VOL" : !momS?"RSI" : extS?"EXTENDED" : !candS?"CANDLE" : "READY";
     const pullB= cfg.legacy || touchL[i], pullS= cfg.legacy || touchU[i];
     const baseB= (ts[i]===1&&ts[i-1]!==1) || (ts[i]===1&&Cl[i]>upper[i]&&pullB);
     const baseS= (ts[i]===-1&&ts[i-1]!==-1) || (ts[i]===-1&&Cl[i]<lower[i]&&pullS);
@@ -685,22 +773,41 @@ function compute(C, HT, cfg){
   }
 
   // ---- Trade simulation on closed candles ----
-  const st={side:0, entry:NaN, sl:NaN, tp1:NaN, tp2:NaN, entryIdx:-1, entryTime:0, tp1Hit:false, be:false, trail:NaN, lev:1, lvl:"", tp1Idx:-1, reUsed:false, warned:false, lastExit:null};
+  const st={side:0, entry:NaN, sl:NaN, tp1:NaN, tp2:NaN, entryIdx:-1, entryTime:0, tp1Hit:false, be:false, trail:NaN, lev:1, lvl:"", tp1Idx:-1, reUsed:false, warned:false, beEarly:false, lastExit:null};
   const trades=[], events=[], days={};
   const slLine=nanArr(n), trailLine=nanArr(n);
   let balance=cfg.capital, peak=cfg.capital, maxDD=0, lastTrade=null;
   const getDay=k=> days[k] || (days[k]={tp1:0,tp2:0,loss:0,early:0,startBal:balance,endBal:balance});
-  let earlyCount=0, earlySaved=0;
+  let earlyCount=0, earlySaved=0, lastLossIdx=-1e9;
+  // Capital protection: no new trades after a losing trade (for a few candles), or once the day
+  // has hit its loss limit (count or %). Resets at the start of each day.
+  function protectBlock(i){
+    if(!cfg.protect) return "";
+    if(cfg.lossPause>0 && i-lastLossIdx<cfg.lossPause) return "LOSS PAUSE";
+    const ds=days[dayKey(T[i])]; if(!ds) return "";
+    if(cfg.maxDayLosses>0 && ds.loss+ds.early>=cfg.maxDayLosses) return "DAY LOSS LIMIT";
+    if(cfg.maxDayLossPct>0 && ds.startBal>0 && (ds.endBal-ds.startBal)/ds.startBal*100<=-cfg.maxDayLossPct) return "DAY LOSS LIMIT";
+    return "";
+  }
   const levNow=()=> cfg.useLev ? st.lev : 1;
   const hitPct=px=> st.side*(px-st.entry)/st.entry*levNow()*100;
 
-  function open(i,d,slOverride,pb){
-    const lv=levAt(i), e=Cl[i];
-    Object.assign(st,{side:d, entry:e, sl: Number.isFinite(slOverride) ? slOverride : e-d*atr[i]*P.sl, tp1:e+d*atr[i]*P.tp1, tp2:e+d*atr[i]*tp2ATR[i],
-      entryIdx:i, entryTime:T[i], tp1Hit:false, be:false, trail:NaN, lev:lv.lev, lvl:lv.lvl, tp1Idx:-1, reUsed:false, warned:false});
+  // e = fill price (candle close for market entries, the limit price for limit fills);
+  // k = candle whose indicator values set the stop/targets (the previous candle for limit fills).
+  function open(i,d,slOverride,pb,e,k){
+    if(e===undefined) e=Cl[i]; if(k===undefined) k=i;
+    const pl=plan(k,d,e,slOverride);
+    if(!pl.ok){
+      events.push({i, time:T[i], kind:"CANCEL", side:d, price:e, why:pl.why, level:pl.level});
+      st.lastExit=i; return false;
+    }
+    const lv=levAt(k);
+    Object.assign(st,{side:d, entry:e, sl:pl.sl, tp1:pl.tp1, tp2:pl.tp2,
+      entryIdx:i, entryTime:T[i], tp1Hit:false, be:false, trail:NaN, lev:lv.lev, lvl:lv.lvl, tp1Idx:-1, reUsed:false, warned:false, beEarly:false});
     const ep=p=> d*(p-e)/e*lv.lev*100;
-    events.push({i, time:T[i], kind:d===1?"BUY":"SELL", side:d, price:e, sl:st.sl, tp1:st.tp1, tp2:st.tp2,
-      lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot", slPct:ep(st.sl), tp1Pct:ep(st.tp1), tp2Pct:ep(st.tp2), brk:d===1?tlUp[i]:tlDn[i], pb:!!pb});
+    events.push({i, time:T[i], kind:d===1?"BUY":"SELL", side:d, price:e, sl:st.sl, tp1:st.tp1, tp2:st.tp2, level:pl.level,
+      lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot", slPct:ep(st.sl), tp1Pct:ep(st.tp1), tp2Pct:ep(st.tp2), brk:d===1?tlUp[i]:tlDn[i], pb:pb||false});
+    return true;
   }
 
   // ---- Pullback entry: after a signal, wait for price to dip back into the ribbon zone,
@@ -725,20 +832,41 @@ function compute(C, HT, cfg){
     return {n:Math.max(3, Math.min(15, n)), why: why.length ? why.join(", ") : "normal market"};
   }
   const pbZone=(i,d)=> d===1 ? {lo:emaS[i]-atr[i]*0.2, hi:upper[i]} : {lo:lower[i], hi:emaS[i]+atr[i]*0.2};
-  function pbStop(i,p){
-    const d=p.side, raw= d===1 ? p.ext-atr[i]*0.25 : p.ext+atr[i]*0.25;
-    const dist=Math.min(Math.max(Math.abs(Cl[i]-raw), atr[i]*0.5), atr[i]*P.sl*1.3);
-    return Cl[i]-d*dist;
+  // Stop just beyond the pullback's extreme (and the entry), using ATR from candle k.
+  function pbStop(k,p,e){
+    const d=p.side, ex= d===1 ? Math.min(p.ext,e) : Math.max(p.ext,e);
+    const raw= d===1 ? ex-atr[k]*0.25 : ex+atr[k]*0.25;
+    // at least 0.8 ATR: a stop tighter than that gets hit by normal candle noise
+    const dist=Math.min(Math.max(Math.abs(e-raw), atr[k]*0.8), atr[k]*P.sl*1.3);
+    return e-d*dist;
   }
-  // one bar of a pending setup: "enter", "cancel:<why>" or ""
+  // The resting limit price for a pending setup, known before candle i opens.
+  //  dip:  after a confirming candle, buy at the middle of its body (sell there for shorts)
+  //  zone: buy at the ribbon centre while the setup is live (sell there for shorts)
+  function pbLimit(i,p){
+    if(Number.isFinite(p.limit)) return p.limit;
+    return (cfg.entryMode==="zone" && i>0) ? emaS[i-1] : NaN;
+  }
+  // one bar of a pending setup: "enter" (market, at close), "fill" (limit filled at p.fillPx),
+  // "limit" (limit order just placed), "cancel:<why>" or ""
   function pbStep(i,p){
-    const d=p.side, z=pbZone(i,d), touch= d===1 ? L[i]<=z.hi : H[i]>=z.lo;
+    const d=p.side, mode=cfg.entryMode||"close";
+    const lim=pbLimit(i,p);
+    if(Number.isFinite(lim) && (d===1 ? L[i]<=lim : H[i]>=lim)){
+      p.fillPx= d===1 ? Math.min(O[i],lim) : Math.max(O[i],lim);   // a gap past the limit fills at the open
+      return "fill";
+    }
+    const z=pbZone(i,d), touch= d===1 ? L[i]<=z.hi : H[i]>=z.lo;
     p.ext= d===1 ? Math.min(p.ext,L[i]) : Math.max(p.ext,H[i]);
     p.touched=p.touched||touch;
     if(d===1 ? Cl[i]<lower[i] : Cl[i]>upper[i]) return "cancel:TREND FAILED";
     if(ts[i]!==d) return "cancel:TREND FLIPPED";
+    if(Number.isFinite(p.limit)) return i>=p.limitBy ? `cancel:${d===1?"DIP":"RALLY"} NOT FILLED` : "";
     if(!p.touched && (d===1 ? H[i]>=p.miss : L[i]<=p.miss)) return "cancel:MISSED (no pullback)";
-    if(p.touched && (d===1 ? Cl[i]>O[i] && Cl[i]>emaS[i] : Cl[i]<O[i] && Cl[i]<emaS[i])) return "enter";
+    if(mode!=="zone" && p.touched && (d===1 ? Cl[i]>O[i] && Cl[i]>emaS[i] : Cl[i]<O[i] && Cl[i]<emaS[i])){
+      if(mode==="dip"){ p.limit=(O[i]+Cl[i])/2; p.limitBy=i+3; return "limit"; }
+      return "enter";
+    }
     if(i-p.i>=p.bars) return "cancel:EXPIRED";
     return "";
   }
@@ -746,19 +874,22 @@ function compute(C, HT, cfg){
     const d=st.side, lev=levNow();
     const raw=p=> d*(p-st.entry)/st.entry;
     const fee=cfg.useFees ? 2*cfg.fee/100*lev : 0;
-    const pnl= partial ? (0.5*raw(st.tp1)+0.5*raw(px))*lev-fee : raw(px)*lev-fee;
+    // TP1 closes tp1Share % of the position; the rest rides to TP2 (or spike / trail / break-even)
+    const w1=Math.min(100,Math.max(0, Number.isFinite(+cfg.tp1Share) ? +cfg.tp1Share : 40))/100;
+    const pnl= partial ? (w1*raw(st.tp1)+(1-w1)*raw(px))*lev-fee : raw(px)*lev-fee;
     const slTotal=(raw(st.sl)*lev-fee)*100;
     if(reason==="EARLY"){ earlyCount++; earlySaved+=pnl*100-slTotal; }
     const ds=getDay(dayKey(T[i]));
+    if(pnl<0) lastLossIdx=i;
     balance=Math.max(0, balance*(1+pnl)); ds.endBal=balance;
-    if(reason==="TP2") ds.tp2++;
+    if(reason==="TP2" || reason==="SPIKE") ds.tp2++;
     if(reason==="SL" || (reason==="FLIP" && pnl<0)) ds.loss++;
     if(reason==="EARLY") ds.early++;
     peak=Math.max(peak,balance); maxDD=Math.max(maxDD, peak>0?(peak-balance)/peak:0);
     lastTrade={side:d, entryTime:st.entryTime, entry:st.entry, exitTime:T[i], exit:px, reason, tp1Hit:st.tp1Hit, tp1:st.tp1, tp2:st.tp2, pnl, lev, lvl:st.lvl};
     trades.push(lastTrade);
     events.push({i, time:T[i], kind:reason, side:d, price:px, pct:hitPct(px), total:pnl*100, same:!!same, tp1:st.tp1, slTotal, reasons:reasons||[]});
-    Object.assign(st,{side:0, entry:NaN, sl:NaN, tp1:NaN, tp2:NaN, entryIdx:-1, tp1Hit:false, be:false, trail:NaN, lastExit:i});
+    Object.assign(st,{side:0, entry:NaN, sl:NaN, tp1:NaN, tp2:NaN, entryIdx:-1, tp1Hit:false, be:false, trail:NaN, beEarly:false, lastExit:i});
   }
   function manage(i){
     const d=st.side;
@@ -802,15 +933,40 @@ function compute(C, HT, cfg){
       const nt=Cl[i]-d*trailATR[i]*P.trailMult;
       st.trail= Number.isNaN(st.trail) ? nt : (d===1 ? Math.max(st.trail,nt) : Math.min(st.trail,nt));
     }
+    // Spike exit for the runner after TP1: a resting order far beyond the ribbon (level known before
+    // this candle). Catches blow-off highs (plunges for shorts) that often snap back before TP2.
+    let spikeNow=false, spikePx=NaN;
+    if(cfg.spikeExit && tp1Before && !tp2Now && i>0){
+      spikePx= d===1 ? upper[i-1]+atr[i-1]*cfg.spikeATR : lower[i-1]-atr[i-1]*cfg.spikeATR;
+      spikeNow= d*(spikePx-st.tp1)>0 && hitTP(spikePx) && !(cfg.conservative && (useStop||useTrail));
+    }
     if(tp2Now) close(i, st.tp2, "TP2", true);
-    else if(useStop){ if(st.be && st.tp1Hit) close(i, st.sl, "BE", true); else close(i, st.sl, "SL", false); }
+    else if(spikeNow) close(i, spikePx, "SPIKE", true);
+    else if(useStop){ if(st.be && st.tp1Hit) close(i, st.sl, "BE", true); else if(st.beEarly) close(i, st.sl, "BE", false); else close(i, st.sl, "SL", false); }
     else if(useTrail) close(i, trailOld, "TRAIL", true);
+    // Early break-even: once price has gone most of the way to TP1, move the stop to entry
+    // (plus fees), so the trade can no longer become a loss. Applies from the next candle.
+    if(st.side!==0 && cfg.protect && cfg.beTrigger>0 && !st.tp1Hit && !st.beEarly){
+      const best= d===1 ? H[i] : L[i], need=Math.abs(st.tp1-st.entry)*cfg.beTrigger;
+      if(d*(best-st.entry)>=need){
+        const feeAdj= cfg.useFees ? 2*cfg.fee/100 : 0;
+        st.sl=st.entry*(1+d*feeAdj); st.beEarly=true;
+        events.push({i, time:T[i], kind:"BEMOVE", side:d, price:st.sl});
+      }
+    }
   }
 
   const lastIsClosed = n>0 && C[n-1].closed;
   const closedN = lastIsClosed ? n : n-1;
   const warm=60;
+  let curDayK=null;
   for(let i=warm;i<closedN;i++){
+    const dk=dayKey(T[i]);
+    // Daily reset: each day trades with a fresh daily investment, no carry-over from the day before.
+    // A trade still open at midnight closes against the new day's money.
+    if(cfg.dailyReset!==false && dk!==curDayK){ balance=cfg.capital; peak=cfg.capital; }
+    curDayK=dk;
+    getDay(dk);
     const prevSide=st.side;
     if(cfg.flip && prevSide!==0 && i>st.entryIdx && !st.tp1Hit){
       if(prevSide===1 && ts[i]===-1 && ts[i-1]!==-1 && L[i]>st.sl) close(i, Cl[i], "FLIP", false);
@@ -818,7 +974,15 @@ function compute(C, HT, cfg){
     }
     if(prevSide===0 && pend && i>pend.i){
       const r=pbStep(i,pend);
-      if(r==="enter"){ const p=pend; pend=null; open(i,p.side,pbStop(i,p),true); }
+      if(r==="enter"){ const p=pend; pend=null; open(i,p.side,pbStop(i,p,Cl[i]),true); }
+      else if(r==="fill"){
+        const p=pend; pend=null;
+        if(open(i,p.side,pbStop(i-1,p,p.fillPx),"limit",p.fillPx,i-1)){
+          // after the fill, the same candle may also have reached the stop: count that as a loss
+          if(cfg.conservative && (p.side===1 ? L[i]<=st.sl : H[i]>=st.sl)) close(i, st.sl, "SL", false);
+        }
+      }
+      else if(r==="limit") events.push({i, time:T[i], kind:"LIMIT", side:pend.side, spot:cfg.market==="spot", price:pend.limit, until:pend.limitBy-i});
       else if(r.startsWith("cancel:")){ events.push({i, time:T[i], kind:"CANCEL", side:pend.side, price:Cl[i], why:r.slice(7)}); pend=null; st.lastExit=i; }
     }
     else if(prevSide===0 && !pend){
@@ -843,12 +1007,7 @@ function compute(C, HT, cfg){
   // ---- Bounce back (up from support) / fall back (down from resistance) ----
   // Levels are swing highs/lows that were already confirmed at that time (no peeking ahead).
   // A level counts once price has turned there at least twice.
-  const RV_LB=10, pivots=[];
-  for(let k=RV_LB;k<n-RV_LB;k++){
-    let isH=true, isL=true;
-    for(let j=k-RV_LB;j<=k+RV_LB;j++){ if(j===k) continue; if(H[j]>H[k]) isH=false; if(L[j]<L[k]) isL=false; if(!isH&&!isL) break; }
-    if(isH) pivots.push({p:H[k], k}); if(isL) pivots.push({p:L[k], k});
-  }
+  // (uses the swing levels computed above)
   const rngAvg20=sma(H.map((h,j)=>h-L[j]),50);
   function levelNear(i, price, side){            // side 1 = support below/at price, -1 = resistance
     const tol=(rngAvg20[i]||atr[i])*0.8; let best=null;
@@ -911,21 +1070,25 @@ function compute(C, HT, cfg){
   live.whyB=sNow.whyB; live.whyS=sNow.whyS;
   if(!lastIsClosed && li>0){
     if(st.side===0 && pend){
-      const p={...pend}, r= li>pend.i ? pbStep(li,p) : "", z=pbZone(li,p.side);
-      live.zone={side:p.side, lo:z.lo, hi:z.hi, touched:p.touched};
-      if(r==="enter"){
-        const d=p.side, e=Cl[li], lv=levAt(li), ep=x=> d*(x-e)/e*lv.lev*100, sl=pbStop(li,p);
-        const tp1=e+d*atr[li]*P.tp1, tp2=e+d*atr[li]*tp2ATR[li];
-        live.pre= d===1?"BUY":"SELL";
-        live.preData={side:d, price:e, sl, tp1, tp2, lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot", slPct:ep(sl), tp1Pct:ep(tp1), tp2Pct:ep(tp2), pb:true};
-      }else if(p.touched && !r) live.items.push({kind:"LZONE", side:p.side, lo:z.lo, hi:z.hi});
+      const p={...pend}, lim=pbLimit(li,p), r= li>pend.i ? pbStep(li,p) : "", z=pbZone(li,p.side);
+      live.zone={side:p.side, lo:z.lo, hi:z.hi, touched:p.touched, limit: Number.isFinite(p.limit) ? p.limit : lim};
+      if(r==="enter" || r==="fill"){
+        const d=p.side, fill=r==="fill", e= fill ? p.fillPx : Cl[li], k= fill ? li-1 : li;
+        const pl=plan(k, d, e, pbStop(k,p,e)), lv=levAt(k), ep=x=> d*(x-e)/e*lv.lev*100;
+        if(pl.ok){
+          live.pre= d===1?"BUY":"SELL";
+          live.preData={side:d, price:e, sl:pl.sl, tp1:pl.tp1, tp2:pl.tp2, lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot",
+            slPct:ep(pl.sl), tp1Pct:ep(pl.tp1), tp2Pct:ep(pl.tp2), pb:fill?"limit":true, filled:fill};
+        }
+      }else if(p.touched && !r) live.items.push({kind:"LZONE", side:p.side, lo:z.lo, hi:z.hi, limit:live.zone.limit});
     }
     else if(st.side===0){
       if(sNow.buy && !cfg.pullbackEntry) live.pre="BUY"; else if(sNow.sell && !cfg.pullbackEntry) live.pre="SELL";
       if(live.pre){
         const d=live.pre==="BUY"?1:-1, e=Cl[li], lv=levAt(li), ep=p=> d*(p-e)/e*lv.lev*100;
-        const sl=e-d*atr[li]*P.sl, tp1=e+d*atr[li]*P.tp1, tp2=e+d*atr[li]*tp2ATR[li];
-        live.preData={side:d, price:e, sl, tp1, tp2, lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot", slPct:ep(sl), tp1Pct:ep(tp1), tp2Pct:ep(tp2)};
+        const pl=plan(li, d, e);
+        if(pl.ok) live.preData={side:d, price:e, sl:pl.sl, tp1:pl.tp1, tp2:pl.tp2, lev:lv.lev, lvl:lv.lvl, spot:cfg.market==="spot", slPct:ep(pl.sl), tp1Pct:ep(pl.tp1), tp2Pct:ep(pl.tp2)};
+        else live.pre=null;
       }
     }
     else if(li>st.entryIdx){
@@ -946,14 +1109,15 @@ function compute(C, HT, cfg){
     live.hype={state:hype[li], move:HY.move[li], vr:HY.vr[li], rsi:rsi[li], weak:HY.weak[li]};
   const lc=closedN-1;
   const entryAtLast=events.find(e=>e.i===lc && (e.kind==="BUY"||e.kind==="SELL"));
-  const sig= live.pre ? "P-"+live.pre : entryAtLast ? entryAtLast.kind : live.zone ? (live.zone.touched?"IN ZONE":"WAIT DIP") : "NONE";
+  const sig= live.pre ? "P-"+live.pre : entryAtLast ? entryAtLast.kind : live.zone ? (Number.isFinite(live.zone.limit)?"LIMIT SET":live.zone.touched?"IN ZONE":"WAIT DIP") : "NONE";
 
   const wins=trades.filter(t=>t.pnl>0).length;
   return {
     T, ts, upper, lower, emaS, htfVal, htfValid, slLine, trailLine, tlUp, tlDn,
     revStats, st:{...st}, trades, events, days, live, sig, lastTrade, spot:cfg.market==="spot", legacy:!!cfg.legacy, early:{count:earlyCount, saved:earlySaved},
     exitInfo: cfg.earlyExit && st.side!==0 && !st.tp1Hit ? (live.exit || (lastIsClosed ? earlyCheck(li, st) : earlyCheck(Math.max(0,li-1), st))) : null,
-    stats:{count:trades.length, winRate:trades.length?wins/trades.length:NaN, net:balance/cfg.capital-1, maxDD, balance},
+    stats:(()=>{ const reset=cfg.dailyReset!==false, sum=Object.values(days).reduce((a,d)=>a+d.endBal-d.startBal,0);
+      return {count:trades.length, winRate:trades.length?wins/trades.length:NaN, net: reset ? sum/cfg.capital : balance/cfg.capital-1, maxDD, balance: reset ? cfg.capital+sum : balance}; })(),
     snap:{price:Cl[li], market:market(li), rsi:rsi[li], lev:levAt(li), hype:hype[li]}
   };
 }
@@ -1066,7 +1230,7 @@ function gapPt(i, arr, color){
 
 function markerFor(e){
   const long=e.side===1, up=long?"aboveBar":"belowBar", dn=long?"belowBar":"aboveBar";
-  const m={BUY:["belowBar","arrowUp",TV.lime,"BUY"], SELL:["aboveBar","arrowDown",TV.red,"SELL"], TP1:[up,"circle",TV.blue,"TP1"], TP2:[up,"circle",TV.navy,"TP2"],
+  const m={BUY:["belowBar","arrowUp",TV.lime,"BUY"], SELL:["aboveBar","arrowDown",TV.red,"SELL"], TP1:[up,"circle",TV.blue,"TP1"], TP2:[up,"circle",TV.navy,"TP2"], SPIKE:[up,"circle",TV.navy,"SPK"],
     SL:[dn,"square",TV.maroon,"SL"], EARLY:[dn,"square",TV.orange,"EXIT"], WARN:[dn,"circle","#FDD835","!"], BE:[dn,"square",TV.maroon,"BE"], TRAIL:[dn,"square",TV.silver,"TR"], FLIP:[dn,"square",TV.maroon,"FLIP"],
     RE:[long?"belowBar":"aboveBar", long?"arrowUp":"arrowDown", long?TV.lime:TV.red, long?"RE+":"RE-"]}[e.kind];
   return m ? {time:e.time, position:m[0], shape:m[1], color:m[2], text:m[3]} : null;
@@ -1103,13 +1267,15 @@ function drawChart(R, full){
   const s=R.st;
   if(s.side!==0){
     const add=(price,color,title,style=2)=>priceLines.push(candleS.createPriceLine({price,color,title,lineStyle:style,lineWidth:1,axisLabelVisible:true,lineVisible:style!==-1}));
-    add(s.sl, s.be?TV.blue:TV.red, s.be?"BE":"SL", 0);
+    add(s.sl, (s.be||s.beEarly)?TV.blue:TV.red, (s.be||s.beEarly)?"BE":"SL", 0);
     if(!s.tp1Hit) add(s.tp1, TV.aqua, "TP1");
     add(s.tp2, TV.navy, "TP2");
     if(s.be && Number.isFinite(s.trail)) add(s.trail, TV.purple, "TRAIL EXIT", 0);
   }else if(R.live.zone){
     const z=R.live.zone, add=(price,title)=>priceLines.push(candleS.createPriceLine({price,color:TV.aqua,title,lineStyle:2,lineWidth:1,axisLabelVisible:true}));
     add(z.hi, "ENTRY ZONE"); add(z.lo, "ENTRY ZONE");
+    if(Number.isFinite(z.limit)) priceLines.push(candleS.createPriceLine({price:z.limit, color:z.side===1?TV.lime:TV.red, lineStyle:0, lineWidth:2, axisLabelVisible:true,
+      title: z.side===1 ? "BUY LIMIT" : R.spot ? "SELL LIMIT" : "SHORT LIMIT"}));
   }
 }
 
@@ -1191,10 +1357,12 @@ function buildLabels(R){
     const long=e.side===1, tpPos=long?"top":"bottom", stPos=long?"bottom":"top";
     switch(e.kind){
       case "SETUP": add(e.i, long?"bottom":"top", 0.5, `${long?"BUY":e.spot?"SELL":"SHORT"} SETUP ⏳\nDon't chase. Wait for ${long?"dip":"bounce"} to\n${fmt(e.zlo)} – ${fmt(e.zhi)}\nValid ${e.bars} candles${e.auto?` (auto: ${e.why})`:""}`, "#FDD835", TV.black); break;
-      case "CANCEL": add(e.i, long?"bottom":"top", 0.6, `SETUP CANCELLED\n${e.why}`, "#787B86", TV.white); break;
+      case "CANCEL": add(e.i, long?"bottom":"top", 0.6, `SETUP CANCELLED\n${e.why}${Number.isFinite(e.level)?`\nat ${fmt(e.level)}`:""}`, "#787B86", TV.white); break;
+      case "LIMIT": add(e.i, long?"bottom":"top", 0.7, `${long?"BUY":e.spot?"SELL":"SHORT"} LIMIT SET 🎯\n${fmt(e.price)}\nValid ${e.until} candles`, TV.aqua, TV.black); break;
+      case "SPIKE": add(e.i, tpPos, 6, `${long?"SOLD THE SPIKE ✅":"COVERED THE PLUNGE ✅"}\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, TV.navy, TV.white); break;
       case "BUY": case "SELL": {
         entryBars.add(e.i);
-        let t=`${e.kind==="SELL"&&!e.spot?"SELL / SHORT":e.kind}${e.pb?" (pullback)":""}\nEntry: ${fmt(e.price)}\nSL: ${fmt(e.sl)} (${pctTxt(e.slPct)})\nTP1: ${fmt(e.tp1)} (${pctTxt(e.tp1Pct)})\nTP2: ${fmt(e.tp2)} (${pctTxt(e.tp2Pct)})`+(e.spot?"":`\nLEV: ${e.lev}x (${e.lvl})`);
+        let t=`${e.kind==="SELL"&&!e.spot?"SELL / SHORT":e.kind}${e.pb==="limit"?" (limit fill)":e.pb?" (pullback)":""}\nEntry: ${fmt(e.price)}\nSL: ${fmt(e.sl)} (${pctTxt(e.slPct)})\nTP1: ${fmt(e.tp1)} (${pctTxt(e.tp1Pct)})\nTP2: ${fmt(e.tp2)} (${pctTxt(e.tp2Pct)})`+(e.spot?"":`\nLEV: ${e.lev}x (${e.lvl})`);
         if(e.brk && cfg.showBreaks) t+=`\n\nBREAK P: ${fmt(e.price)}`;
         if(long) add(e.i,"bottom",0,t, e.brk&&cfg.showBreaks?TV.teal:TV.lime, TV.black);
         else add(e.i,"top",0,t, TV.red, TV.black);
@@ -1207,7 +1375,8 @@ function buildLabels(R){
         break;
       case "TRAIL": add(e.i, stPos, 8, `TRAIL EXIT✅\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, TV.silver, TV.black); break;
       case "SL": add(e.i, stPos, 9, `STOP LOSS ❌\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, TV.maroon, TV.white); break;
-      case "BE": add(e.i, stPos, 9, `BE ❌\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, TV.maroon, TV.white); break;
+      case "BE": add(e.i, stPos, 9, `${e.total>=-0.01?"BREAK-EVEN, NO LOSS":"BE ❌"}\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, e.total>=-0.01?TV.gray:TV.maroon, TV.white); break;
+      case "BEMOVE": add(e.i, tpPos, 4.5, `STOP TO BREAK-EVEN 🛡️\n${fmt(e.price)}`, TV.blue, TV.white); break;
       case "REV": if(cfg.showRev){ const h=revLabel(e,false); add(e.i, h.pos, 9.5, h.text, h.b, h.f); } break;
       case "HYPE": if(cfg.showHype){ const h=hypeLabel(e, false); add(e.i, h.pos, 10, h.text, h.b, h.f); } break;
       case "FLIP": add(e.i, stPos, 9, `TREND FLIP EXIT\n${fmt(e.price)}\nTotal: ${pctTxt(e.total)}`, TV.maroon, TV.white); break;
@@ -1227,14 +1396,16 @@ function buildLabels(R){
   if(R.live.preData && cfg.showLivePre){
     const e=R.live.preData, buy=e.side===1;
     add(li, buy?"bottom":"top", 3,
-      `PRE-${buy?"BUY":"SELL"}\nEntry: ${fmt(e.price)}\nSL: ${fmt(e.sl)} (${pctTxt(e.slPct)})\nTP1: ${fmt(e.tp1)} (${pctTxt(e.tp1Pct)})\nTP2: ${fmt(e.tp2)} (${pctTxt(e.tp2Pct)})`+(e.spot?"":`\nLEV: ${e.lev}x (${e.lvl})`)+`\nConfirms at candle close`,
+      `PRE-${buy?"BUY":"SELL"}\nEntry: ${fmt(e.price)}\nSL: ${fmt(e.sl)} (${pctTxt(e.slPct)})\nTP1: ${fmt(e.tp1)} (${pctTxt(e.tp1Pct)})\nTP2: ${fmt(e.tp2)} (${pctTxt(e.tp2Pct)})`+(e.spot?"":`\nLEV: ${e.lev}x (${e.lvl})`)+(e.filled?`\nLimit filled (live)`:`\nConfirms at candle close`),
       buy?TV.yellow:TV.orange, TV.black);
   }
   for(const it of R.live.items){
     if(it.kind==="LTP1") add(li, long?"top":"bottom", 7, `LIVE TP1\n${fmt(it.price)}\n${pctTxt(it.pct)}`, TV.aqua, TV.black);
     if(it.kind==="LTP2") add(li, long?"top":"bottom", 7.5, `LIVE TP2\n${fmt(it.price)}\n${pctTxt(it.pct)}`, TV.blue, TV.white);
     if(it.kind==="LTR") add(li, long?"bottom":"top", 8, `LIVE TRAIL EXIT\n${fmt(it.price)}`, TV.white, TV.black);
-    if(it.kind==="LZONE") add(li, it.side===1?"bottom":"top", 8.7, `IN ENTRY ZONE 🎯\n${fmt(it.lo)} – ${fmt(it.hi)}\nWait for a ${it.side===1?"green":"red"} close`, TV.aqua, TV.black);
+    if(it.kind==="LZONE") add(li, it.side===1?"bottom":"top", 8.7, Number.isFinite(it.limit)
+      ? `${it.side===1?"BUY":"SELL"} LIMIT WAITING 🎯\n${fmt(it.limit)}`
+      : `IN ENTRY ZONE 🎯\n${fmt(it.lo)} – ${fmt(it.hi)}\nWait for a ${it.side===1?"green":"red"} close`, TV.aqua, TV.black);
     if(it.kind==="LEX") add(li, long?"bottom":"top", 8.8, `LIVE EXIT ⚠️\nPrice: ${fmt(it.price)}\n${it.reasons.length}/5 signs`, TV.orange, TV.black);
     if(it.kind==="LSL") add(li, long?"bottom":"top", 9, `${it.be?"LIVE BE":"LIVE SL"}\nPrice: ${fmt(it.price)}`, TV.red, TV.white);
   }
@@ -1485,15 +1656,15 @@ FLOAT_KEYS.forEach(k=>{
 // ============================================================================
 // INFO TABLE + DAILY TABLE (same layout as the Pine tables)
 // ============================================================================
-const CLOSE_TXT={TP2:"TP2 HIT", SL:"SL HIT", BE:"BE HIT", TRAIL:"TRAIL", FLIP:"FLIP", EARLY:"EARLY EXIT"};
-const FAIL_TXT={SL:"SL HIT(❌)", BE:"SL HIT(❌)", TRAIL:"TRAIL EXIT(❌)", FLIP:"FLIP EXIT(❌)", EARLY:"EARLY EXIT(⚠️)"};
+const CLOSE_TXT={TP2:"TP2 HIT", SPIKE:"SPIKE TP", SL:"SL HIT", BE:"BE HIT", TRAIL:"TRAIL", FLIP:"FLIP", EARLY:"EARLY EXIT"};
+const FAIL_TXT={SL:"SL HIT(❌)", BE:"SL HIT(❌)", TRAIL:"TRAIL EXIT(❌)", FLIP:"FLIP EXIT(❌)", EARLY:"EARLY EXIT(⚠️)", SPIKE:"SPIKE EXIT(✅)"};
 const compactVol=v=> v==="VERY HIGH"?"VHIGH" : v==="EXTREME"?"EXT" : v==="MEDIUM"?"MED" : v;
 const a88=hex=> hex+"E0";
 
 function drawInfo(R){
   const s=R.st, lt=R.lastTrade, price=R.snap.price, live=R.live.items.map(x=>x.kind);
   const mk=R.snap.market, mktCol= mk==="BULLISH"?TV.lime : mk==="BEARISH"?TV.red : TV.orange;
-  const sigCol= R.sig==="IN ZONE"?TV.aqua : R.sig==="WAIT DIP"?"#FDD835" : R.sig==="P-BUY"?TV.yellow : R.sig==="P-SELL"?TV.orange : R.sig==="BUY"?TV.lime : R.sig==="SELL"?TV.red : "#B2B5BE";
+  const sigCol= R.sig==="IN ZONE"||R.sig==="LIMIT SET"?TV.aqua : R.sig==="WAIT DIP"?"#FDD835" : R.sig==="P-BUY"?TV.yellow : R.sig==="P-SELL"?TV.orange : R.sig==="BUY"?TV.lime : R.sig==="SELL"?TV.red : "#B2B5BE";
   const dist=(target,profit)=> Math.max(profit ? s.side*(target-price) : s.side*(price-target), 0);
   let bias, tp1, tp2, slx, slBg=TV.purple, stop;
   if(s.side!==0){
@@ -1505,14 +1676,14 @@ function drawInfo(R){
     const ex= s.be && Number.isFinite(s.trail) ? s.trail : s.sl;
     slx= live.includes("LTP2") ? `${fmt(s.tp2)}(✅)` : fail || `${fmt(ex)}(-${fmt(dist(ex,false))})`;
     slBg= live.includes("LTP2") ? TV.green : fail ? TV.red : TV.purple;
-    stop= s.be ? "BE" : "ORG";
+    stop= (s.be||s.beEarly) ? "BE" : "ORG";
   }else if(lt){
     bias=CLOSE_TXT[lt.reason]; stop=CLOSE_TXT[lt.reason];
     const fail=FAIL_TXT[lt.reason];
     tp1= lt.tp1Hit ? `${fmt(lt.tp1)}(✅)` : fail;
     tp2= lt.reason==="TP2" ? `${fmt(lt.tp2)}(✅)` : fail;
     slx= lt.reason==="TP2" ? `${fmt(lt.tp2)}(✅)` : fail;
-    slBg= lt.reason==="TP2" ? TV.green : TV.red;
+    slBg= lt.reason==="TP2" || lt.reason==="SPIKE" ? TV.green : TV.red;
   }else{ bias="NONE"; tp1=tp2=slx="N/A"; stop="NONE"; }
   const levSrc= s.side!==0 ? {lev:s.lev, lvl:s.lvl} : lt ? {lev:lt.lev, lvl:lt.lvl} : null;
   const hypeCol= R.snap.hype==="FALL"?TV.red : R.snap.hype==="HYPED"?TV.orange : R.snap.hype==="BUILDING"?TV.yellow : "#B2B5BE";
@@ -1550,36 +1721,44 @@ function drawDaily(R){
   const keys=[]; for(const c of candles){ const k=dayKey(c.t); if(keys[keys.length-1]!==k) keys.push(k); }
   const show=keys.slice(-Math.max(1,Math.min(7,cfg.daysToShow)));
   const today=dayKey(Date.now()/1000), yday=keys[keys.length-2];
-  let bal=cfg.capital, s1=0, s2=0, s3=0, s4=0;
+  const reset=cfg.dailyReset!==false;
+  let bal=cfg.capital, tot=0, s1=0, s2=0, s3=0, s4=0;
   const cell=(t,b,f)=>`<td style="background:${b};color:${f}">${t}</td>`;
   let html=`<tr>${cell("Day","#787B86D9","#fff")}${cell("T1","#787B86D9","#fff")}${cell("T2","#787B86D9","#fff")}${cell("SL","#787B86D9","#fff")}${cell("EX","#787B86D9","#fff")}${cell("BAL","#787B86D9","#fff")}</tr>`;
   for(const k of show){
     const d=R.days[k], ret= d && d.startBal>0 ? (d.endBal-d.startBal)/d.startBal : 0;
-    bal*=1+ret;
+    if(reset){ bal=cfg.capital*(1+ret); tot+=bal-cfg.capital; } else bal*=1+ret;
     const t1=d?d.tp1:0, t2=d?d.tp2:0, sl=d?d.loss:0, ex=d?d.early:0; s1+=t1; s2+=t2; s3+=sl; s4+=ex;
     const name= k===today?"Today" : k===yday?"Yday" : k.slice(5);
     html+=`<tr>${cell(name,"#B2B5BED9",TV.black)}${cell(t1,"#00BCD4D9",TV.black)}${cell(t2,"#2962FFB3","#fff")}${cell(sl,"#F23645D9","#fff")}${cell(ex,"#FF9800D9",TV.black)}${cell("$"+bal.toFixed(2), bal>=cfg.capital?"#4CAF50D9":"#F23645D9","#fff")}</tr>`;
   }
-  html+=`<tr>${cell("Total","#FFEB3BD9",TV.black)}${cell(s1,"#00BCD4D9",TV.black)}${cell(s2,"#2962FFB3","#fff")}${cell(s3,"#F23645D9","#fff")}${cell(s4,"#FF9800D9",TV.black)}${cell("$"+bal.toFixed(2), bal>=cfg.capital?"#4CAF50D9":"#F23645D9","#fff")}</tr>`;
+  const totTxt= reset ? `${tot>=0?"+":"-"}$${Math.abs(tot).toFixed(2)}` : "$"+bal.toFixed(2), totUp= reset ? tot>=0 : bal>=cfg.capital;
+  html+=`<tr>${cell("Total","#FFEB3BD9",TV.black)}${cell(s1,"#00BCD4D9",TV.black)}${cell(s2,"#2962FFB3","#fff")}${cell(s3,"#F23645D9","#fff")}${cell(s4,"#FF9800D9",TV.black)}${cell(totTxt, totUp?"#4CAF50D9":"#F23645D9","#fff")}</tr>`;
   document.getElementById("dailyBox").innerHTML=html;
 }
 
 // ============================================================================
 // STATS, TRADES, TITLE
 // ============================================================================
-const REASON_TEXT={TP2:"TP2 hit", SL:"Stopped out", BE:"Break-even", TRAIL:"Trailing exit", FLIP:"Trend flip exit", EARLY:"Early exit"};
+const REASON_TEXT={TP2:"TP2 hit", SPIKE:"Took profit on spike", SL:"Stopped out", BE:"Break-even", TRAIL:"Trailing exit", FLIP:"Trend flip exit", EARLY:"Early exit"};
 const timeText=t=>new Date(t*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
 const pairName=()=> cfg.symbol+(cfg.market==="perp"?".P":"");
 
 // Same window as the daily table: the last N days, starting from the daily initial investment.
-function windowStats(R){
-  const keys=[]; for(const c of candles){ const k=dayKey(c.t); if(keys[keys.length-1]!==k) keys.push(k); }
-  const nDays=Math.max(1, Math.min(7, cfg.daysToShow)), show=new Set(keys.slice(-nDays));
+function windowStats(R, bars=candles){
+  const keys=[]; for(const c of bars){ const k=dayKey(c.t); if(keys[keys.length-1]!==k) keys.push(k); }
+  const nDays=Math.max(1, Math.min(7, cfg.daysToShow, keys.length)), show=new Set(keys.slice(-nDays));
   const tr=R.trades.filter(t=>show.has(dayKey(t.exitTime)));
-  let bal=cfg.capital, peak=cfg.capital, dd=0;
-  for(const t of tr){ bal=Math.max(0, bal*(1+t.pnl)); peak=Math.max(peak,bal); dd=Math.max(dd, peak>0?(peak-bal)/peak:0); }
+  const reset=cfg.dailyReset!==false;
+  let bal=cfg.capital, peak=cfg.capital, dd=0, curK=null, sum=0;
+  for(const t of tr){
+    if(reset){ const k=dayKey(t.exitTime); if(k!==curK){ if(curK!==null) sum+=bal-cfg.capital; bal=cfg.capital; peak=cfg.capital; curK=k; } }
+    bal=Math.max(0, bal*(1+t.pnl)); peak=Math.max(peak,bal); dd=Math.max(dd, peak>0?(peak-bal)/peak:0);
+  }
+  if(reset && curK!==null) sum+=bal-cfg.capital;
   const wins=tr.filter(t=>t.pnl>0).length;
-  return {days:nDays, count:tr.length, winRate:tr.length?wins/tr.length:NaN, net:bal/cfg.capital-1, maxDD:dd, balance:bal,
+  return {days:nDays, count:tr.length, winRate:tr.length?wins/tr.length:NaN, reset,
+          net: reset ? sum/cfg.capital : bal/cfg.capital-1, maxDD:dd, balance: reset ? cfg.capital+sum : bal, profit: reset ? sum : bal-cfg.capital,
           early:tr.filter(t=>t.reason==="EARLY").length};
 }
 function drawStats(R){
@@ -1587,9 +1766,11 @@ function drawStats(R){
   document.getElementById("stats").innerHTML=[
     [`Trades (${lbl})`,S.count], ["Win rate",Number.isFinite(S.winRate)?(S.winRate*100).toFixed(0)+"%":"N/A"],
     ["Net return",`<span class="${S.net>=0?"pos":"neg"}">${(S.net>=0?"+":"")+(S.net*100).toFixed(1)}%</span>`],
-    ["Max drawdown","-"+(S.maxDD*100).toFixed(1)+"%"], ["Balance",`$${S.balance.toFixed(2)}`]
+    [S.reset?"Worst day drawdown":"Max drawdown","-"+(S.maxDD*100).toFixed(1)+"%"],
+    S.reset ? ["Total profit",`<span class="${S.profit>=0?"pos":"neg"}">${S.profit>=0?"+":"-"}$${Math.abs(S.profit).toFixed(2)}</span>`] : ["Balance",`$${S.balance.toFixed(2)}`]
   ].map(([k,v])=>`<div><small>${k}</small><strong class="num">${v}</strong></div>`).join("");
-  document.getElementById("statsNote").textContent= `Results for the same days as the daily table (${lbl}), starting from $${cfg.capital}. `+
+  document.getElementById("statsNote").textContent= (S.reset ? `Results for the same days as the daily table (${lbl}). Each day starts fresh with $${cfg.capital} (no carry-over); net return and total profit add up the days. `
+             : `Results for the same days as the daily table (${lbl}), starting from $${cfg.capital} and carrying over day to day. `)+
     (S.early ? `Early exits: ${S.early}. ` : "")+
     (cfg.showRev && R.revStats && R.revStats.hit+R.revStats.fail ? `Bounce / fall back signals on loaded history: ${R.revStats.hit+R.revStats.fail} finished, ${R.revStats.hit} reached target (${Math.round(R.revStats.hit/(R.revStats.hit+R.revStats.fail)*100)}%). ` : "")+
     (R.legacy ? "Original rules: no fees, and candles touching both a target and the stop count as a win, so these numbers are best-case." : "v2 rules: fees included and ambiguous candles count as a loss.");
@@ -1705,8 +1886,11 @@ function updateClearAll(){
 function eventMessage(e, head=`${pairName()} ${cfg.tf}`, fmt=window.fmtMain){
   switch(e.kind){
     case "SETUP": return `${e.side===1?"BUY":"SELL"} SETUP ${head}\nDon't chase. Wait for price to ${e.side===1?"dip":"bounce"} to ${fmt(e.zlo)} – ${fmt(e.zhi)} (valid ${e.bars} candles${e.auto?`, auto: ${e.why}`:""}).`;
-    case "CANCEL": return `Setup cancelled ${head}: ${e.why}.`;
-    case "BUY": case "SELL": return `${e.kind}${e.pb?" (pullback entry)":""} ${head}\nEntry ${fmt(e.price)}  SL ${fmt(e.sl)}\nTP1 ${fmt(e.tp1)}  TP2 ${fmt(e.tp2)}`+(e.spot?"":`  LEV ${e.lev}x`);
+    case "CANCEL": return `Setup cancelled ${head}: ${e.why}${Number.isFinite(e.level)?` at ${fmt(e.level)}`:""}.`;
+    case "LIMIT": return `${e.side===1?"BUY":"SELL"} LIMIT ${head}\nPlace a limit order at ${fmt(e.price)} (valid ${e.until} candles). Don't chase if it isn't filled.`;
+    case "SPIKE": return `Spike exit ${head} at ${fmt(e.price)}: took the rest of the profit. Total ${pctTxt(e.total)}`;
+    case "BUY": case "SELL": return `${e.kind}${e.pb==="limit"?" (limit filled)":e.pb?" (pullback entry)":""} ${head}\nEntry ${fmt(e.price)}  SL ${fmt(e.sl)}\nTP1 ${fmt(e.tp1)}  TP2 ${fmt(e.tp2)}`+(e.spot?"":`  LEV ${e.lev}x`);
+    case "BEMOVE": return `Stop moved to break-even ${head} at ${fmt(e.price)}. This trade can no longer lose.`;
     case "TP1": return `TP1 hit ${head} at ${fmt(e.price)}. Stop moved to break-even.`;
     case "TP2": return `TP2 hit ${head} at ${fmt(e.price)}. Total ${pctTxt(e.total)}`;
     case "SL": return `Stop loss ${head} at ${fmt(e.price)}. Total ${pctTxt(e.total)}`;
@@ -2255,13 +2439,13 @@ async function scanList(list){
     if(!cfg.watchlist.some(x=>wKey(x)===wKey(w))) continue;
     setScanStatus(`Checking ${++done} of ${list.length}`);
     try{
-      const hist=await fetchHistory(w.market, w.symbol, cfg.tf, 1000);
+      const hist=await fetchHistory(w.market, w.symbol, cfg.tf, barsWanted(cfg.tf));
       const bars=hist.bars; if(bars.length<150) throw new Error("SHORT");
       let ht=[];
       if(!cfg.legacy && cfg.useHTF && TF_SEC[cfg.htf]>TF_SEC[cfg.tf]) ht=(await fetchHistory(w.market, w.symbol, cfg.htf, 500)).bars;
       const R=compute(bars, ht, {...cfg, market:w.market}), last=bars[bars.length-1];
       const back=Math.min(bars.length-1, Math.round(86400/TF_SEC[cfg.tf]));
-      scanData.set(wKey(w), {R, prec:autoPrecision(hist.dec,last.c), price:last.c, chg:last.c/bars[bars.length-1-back].c-1});
+      scanData.set(wKey(w), {R, bars, win:windowStats(R,bars), prec:autoPrecision(hist.dec,last.c), price:last.c, chg:last.c/bars[bars.length-1-back].c-1});
       watchAlerts(w, R, bars);
     }catch(e){
       scanData.set(wKey(w), {err: e.message==="BAD_SYMBOL" ? "Pair not found" : e.message==="SHORT" ? "Too new" : "No data"});
@@ -2312,10 +2496,10 @@ function renderWatch(){
     let price="", pill=["Checking…","#787B8626","var(--muted)"], meta="";
     if(d && d.err) pill=[d.err,"#F2364526","var(--neg)"];
     else if(d){
-      const R=d.R, S=R.stats;
+      const R=d.R, S=d.win, per=S.days===1?"today":`${S.days}d`;
       price=`<span class="wP">${d.price.toFixed(d.prec)}</span><small class="wC ${d.chg>=0?"pos":"neg"}">${pctTxt(d.chg*100)} 24h</small>`;
       pill=pillFor(R,d);
-      meta=`<span>Net <b class="${S.net>=0?"pos":"neg"}">${pctTxt(S.net*100)}</b></span><span>Win ${Number.isFinite(S.winRate)?(S.winRate*100).toFixed(0)+"%":"N/A"}</span><span>${S.count} trades</span>`;
+      meta=`<span title="Same days as the daily table">${per}:</span><span>Net <b class="${S.net>=0?"pos":"neg"}">${pctTxt(S.net*100)}</b></span><span>Win ${Number.isFinite(S.winRate)?(S.winRate*100).toFixed(0)+"%":"N/A"}</span><span>${S.count} trades</span>`;
     }
     return `<li class="wItem${active?" active":""}" data-idx="${idx}" data-key="${wKey(w)}" tabindex="0" role="button" aria-label="Open ${wName(w)}">
       <span class="wName">${wName(w)}</span><span class="wPrice num">${price}</span>
@@ -2943,14 +3127,15 @@ document.getElementById("settingsForm").addEventListener("change", async e=>{
   else if(el.tagName==="SELECT") cfg[key]=el.value;
   else { const v=parseFloat(el.value); if(!Number.isFinite(v)) return; cfg[key]=v; }
   saveCfg();
-  if(["useHTF","htfLen","htf"].includes(key)) await refreshHTF();
+  if(["useHTF","htfLen","htf","legacy"].includes(key)) await refreshHTF();
   if(key==="decimals") applyPrecision();
   if(key==="showVolume") applyVolumeLayout();
   render(true);
+  if(key==="daysToShow" || key==="tz"){ for(const d of scanData.values()) if(d.R && d.bars) d.win=windowStats(d.R, d.bars); renderWatch(); }
   if(!["decimals","showLabels","showLivePre","showBreaks","daysToShow","tz"].includes(key)) queueScan();
 });
 document.getElementById("resetBtn").addEventListener("click", ()=>{
-  const keep={floats:cfg.floats, symbol:cfg.symbol, market:cfg.market, tf:cfg.tf, legacy:cfg.legacy, dark:cfg.dark, watchlist:cfg.watchlist, showWatch:cfg.showWatch};
+  const keep={floats:cfg.floats, symbol:cfg.symbol, market:cfg.market, tf:cfg.tf, legacy:cfg.legacy, strictV3:true, dark:cfg.dark, watchlist:cfg.watchlist, showWatch:cfg.showWatch};
   cfg={...DEFAULTS, ...keep}; saveCfg(); buildSettings(); syncRulesUI(); render(true);
 });
 new ResizeObserver(()=>{ ovVersion++; }).observe(wrapEl);
